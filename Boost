@@ -1,0 +1,605 @@
+# -*- coding: utf-8 -*-
+"""
+Bootstrap separado por modelo para datasets grandes (~513 mil registros).
+
+Permite usar variables distintas para:
+- Regresión logística
+- XGBoost
+
+Incluye:
+- Bootstrap de coeficientes de RL sin escalar, IC y cambio de signo
+- Bootstrap de feature importance por gain en XGBoost
+- Bootstrap de |SHAP| medio en XGBoost
+- PSI train vs test para las variables de cada modelo
+
+Instalación:
+    pip install pandas numpy scikit-learn xgboost shap
+
+Uso:
+    python bootstrap_modelos_variables_diferentes.py
+"""
+
+import warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import train_test_split
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from xgboost import XGBClassifier
+
+try:
+    import shap
+    SHAP_AVAILABLE = True
+except ImportError:
+    SHAP_AVAILABLE = False
+
+
+# ----------------------------------------------------------------------
+# 1. Configuración
+# ----------------------------------------------------------------------
+
+DATA_PATH = "datos.csv"
+TARGET = "fraude"
+
+# Variables específicas para regresión logística
+LOGREG_COLS = [
+    "edad",
+    "ingreso",
+    "antiguedad_cliente",
+    "num_transacciones",
+    "monto_promedio",
+    "ratio_monto_ingreso",
+]
+
+# Variables específicas para XGBoost
+XGB_COLS = [
+    "edad",
+    "ingreso",
+    "antiguedad_cliente",
+    "num_transacciones",
+    "monto_promedio",
+    "ratio_monto_ingreso",
+    "num_alertas",
+    "device_score",
+    "hora_transaccion",
+]
+
+TEST_SIZE = 0.25
+RANDOM_STATE = 42
+
+N_BOOTSTRAP = 200
+BOOTSTRAP_SAMPLE_SIZE = 100_000
+SHAP_SAMPLE_SIZE = 20_000
+CI_LEVEL = 0.95
+
+# Regresión logística sin escalar
+LOGREG_PARAMS = {
+    "penalty": None,
+    "solver": "lbfgs",
+    "max_iter": 2000,
+    "random_state": RANDOM_STATE,
+    "n_jobs": -1,
+}
+
+# XGBoost optimizado
+XGB_PARAMS = {
+    "n_estimators": 400,
+    "learning_rate": 0.05,
+    "max_depth": 5,
+    "min_child_weight": 10,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0,
+    "eval_metric": "auc",
+    "random_state": RANDOM_STATE,
+    "n_jobs": -1,
+    "tree_method": "hist",
+    "verbosity": 0,
+}
+
+
+# ----------------------------------------------------------------------
+# 2. Validación de columnas y split
+# ----------------------------------------------------------------------
+
+def validate_columns(df: pd.DataFrame, cols: list, target: str, model_name: str):
+    missing = [c for c in cols + [target] if c not in df.columns]
+
+    if missing:
+        raise ValueError(
+            f"Faltan columnas para {model_name}: {missing}. "
+            "Revisa LOGREG_COLS o XGB_COLS según corresponda."
+        )
+
+    duplicated = [c for c in set(cols) if cols.count(c) > 1]
+    if duplicated:
+        raise ValueError(f"Columnas duplicadas en {model_name}: {duplicated}")
+
+    if target in cols:
+        raise ValueError(f"La variable objetivo '{target}' no puede estar entre las predictoras de {model_name}.")
+
+
+def prepare_model_data(df: pd.DataFrame, cols: list, target: str):
+    X = df[cols].copy()
+    y = df[target].copy()
+    return X, y
+
+
+def make_train_test(X: pd.DataFrame, y: pd.Series):
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=TEST_SIZE,
+        stratify=y,
+        random_state=RANDOM_STATE,
+    )
+    return X_train, X_test, y_train, y_test
+
+
+# ----------------------------------------------------------------------
+# 3. PSI train vs test
+# ----------------------------------------------------------------------
+
+def psi(expected: pd.Series, actual: pd.Series, bins: int = 10) -> float:
+    expected = expected.dropna()
+    actual = actual.dropna()
+
+    if expected.nunique() <= 10:
+        categories = sorted(set(expected.unique()) | set(actual.unique()))
+        exp_prop = expected.value_counts(normalize=True).reindex(categories, fill_value=0)
+        act_prop = actual.value_counts(normalize=True).reindex(categories, fill_value=0)
+    else:
+        edges = np.unique(np.quantile(expected, np.linspace(0, 1, bins + 1)))
+
+        if len(edges) < 3:
+            categories = sorted(set(expected.unique()) | set(actual.unique()))
+            exp_prop = expected.value_counts(normalize=True).reindex(categories, fill_value=0)
+            act_prop = actual.value_counts(normalize=True).reindex(categories, fill_value=0)
+        else:
+            edges[0] = -np.inf
+            edges[-1] = np.inf
+
+            exp_bin = pd.cut(expected, bins=edges, include_lowest=True)
+            act_bin = pd.cut(actual, bins=edges, include_lowest=True)
+
+            exp_prop = exp_bin.value_counts(normalize=True).sort_index()
+            act_prop = act_bin.value_counts(normalize=True).sort_index()
+
+            categories = exp_prop.index.union(act_prop.index)
+            exp_prop = exp_prop.reindex(categories, fill_value=0)
+            act_prop = act_prop.reindex(categories, fill_value=0)
+
+    eps = 1e-6
+    exp_prop = np.clip(exp_prop, eps, None)
+    act_prop = np.clip(act_prop, eps, None)
+
+    return float(np.sum((act_prop - exp_prop) * np.log(act_prop / exp_prop)))
+
+
+def psi_report(X_train: pd.DataFrame, X_test: pd.DataFrame, model_name: str) -> pd.DataFrame:
+    rows = []
+
+    for col in X_train.columns:
+        value = psi(X_train[col], X_test[col])
+
+        if value < 0.10:
+            nivel = "Estable"
+        elif value < 0.25:
+            nivel = "Vigilar"
+        else:
+            nivel = "Shift importante"
+
+        rows.append(
+            {
+                "modelo": model_name,
+                "variable": col,
+                "psi": value,
+                "interpretacion": nivel,
+            }
+        )
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values("psi", ascending=False)
+        .reset_index(drop=True)
+    )
+
+
+# ----------------------------------------------------------------------
+# 4. Bootstrap regresión logística
+# ----------------------------------------------------------------------
+
+def bootstrap_logreg(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    n_bootstrap: int = N_BOOTSTRAP,
+    sample_size: int = BOOTSTRAP_SAMPLE_SIZE,
+    ci_level: float = CI_LEVEL,
+    random_state: int = RANDOM_STATE,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Bootstrap por submuestreo para regresión logística.
+    No escala variables: los coeficientes se interpretan en su escala original.
+    """
+    rng = np.random.default_rng(random_state)
+    n_train = len(X_train)
+
+    if sample_size > n_train:
+        sample_size = n_train
+
+    base_model = LogisticRegression(**LOGREG_PARAMS)
+    base_model.fit(X_train, y_train)
+
+    base_coef = base_model.coef_[0]
+    base_intercept = base_model.intercept_[0]
+
+    coef_samples = []
+    intercept_samples = []
+
+    for _ in range(n_bootstrap):
+        idx = rng.integers(0, n_train, size=sample_size)
+
+        Xb = X_train.iloc[idx]
+        yb = y_train.iloc[idx]
+
+        if yb.nunique() < 2:
+            continue
+
+        if Xb.nunique().min() < 2:
+            continue
+
+        model = LogisticRegression(**LOGREG_PARAMS)
+
+        try:
+            model.fit(Xb, yb)
+        except Exception:
+            continue
+
+        coef_samples.append(model.coef_[0])
+        intercept_samples.append(model.intercept_[0])
+
+    if not coef_samples:
+        raise RuntimeError("No se pudo estimar ninguna réplica de regresión logística.")
+
+    coef_samples = np.vstack(coef_samples)
+    intercept_samples = np.array(intercept_samples)
+
+    alpha = (1 - ci_level) / 2
+    lower_q = alpha * 100
+    upper_q = (1 - alpha) * 100
+
+    rows = []
+
+    for j, col in enumerate(X_train.columns):
+        values = coef_samples[:, j]
+        base_value = base_coef[j]
+
+        if base_value > 0:
+            pct_signo_contrario = np.mean(values < 0)
+        elif base_value < 0:
+            pct_signo_contrario = np.mean(values > 0)
+        else:
+            pct_signo_contrario = np.mean(values != 0)
+
+        rows.append(
+            {
+                "variable": col,
+                "coef_original": base_value,
+                "coef_boot_promedio": values.mean(),
+                "coef_boot_mediana": np.median(values),
+                "coef_boot_sd": values.std(ddof=1),
+                f"ic_{int(ci_level*100)}_inferior": np.percentile(values, lower_q),
+                f"ic_{int(ci_level*100)}_superior": np.percentile(values, upper_q),
+                "pct_positivo": np.mean(values > 0),
+                "pct_negativo": np.mean(values < 0),
+                "pct_cambio_signo": pct_signo_contrario,
+                "odds_ratio_original": np.exp(base_value),
+            }
+        )
+
+    resumen_coef = pd.DataFrame(rows)
+
+    intercept_summary = pd.DataFrame(
+        [
+            {
+                "variable": "intercepto",
+                "coef_original": base_intercept,
+                "coef_boot_promedio": intercept_samples.mean(),
+                "coef_boot_mediana": np.median(intercept_samples),
+                "coef_boot_sd": intercept_samples.std(ddof=1),
+                f"ic_{int(ci_level*100)}_inferior": np.percentile(intercept_samples, lower_q),
+                f"ic_{int(ci_level*100)}_superior": np.percentile(intercept_samples, upper_q),
+            }
+        ]
+    )
+
+    return resumen_coef, intercept_summary
+
+
+# ----------------------------------------------------------------------
+# 5. Bootstrap XGBoost
+# ----------------------------------------------------------------------
+
+def bootstrap_xgb(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    n_bootstrap: int = N_BOOTSTRAP,
+    sample_size: int = BOOTSTRAP_SAMPLE_SIZE,
+    ci_level: float = CI_LEVEL,
+    random_state: int = RANDOM_STATE,
+    shap_sample_size: int = SHAP_SAMPLE_SIZE,
+) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    """
+    Bootstrap por submuestreo para XGBoost.
+    Calcula estabilidad de gain y de |SHAP| medio.
+    """
+    rng = np.random.default_rng(random_state)
+    n_train = len(X_train)
+
+    if sample_size > n_train:
+        sample_size = n_train
+
+    gain_samples = []
+    shap_samples = []
+
+    for _ in range(n_bootstrap):
+        idx = rng.integers(0, n_train, size=sample_size)
+
+        Xb = X_train.iloc[idx]
+        yb = y_train.iloc[idx]
+
+        if yb.nunique() < 2:
+            continue
+
+        model = XGBClassifier(**XGB_PARAMS)
+
+        try:
+            model.fit(Xb, yb)
+        except Exception:
+            continue
+
+        booster = model.get_booster()
+        gain = booster.get_score(importance_type="gain")
+
+        gain_vector = [gain.get(col, 0.0) for col in X_train.columns]
+        gain_samples.append(gain_vector)
+
+        if SHAP_AVAILABLE:
+            shap_idx = rng.choice(
+                len(Xb),
+                size=min(shap_sample_size, len(Xb)),
+                replace=False,
+            )
+            X_shap = Xb.iloc[shap_idx]
+
+            explainer = shap.TreeExplainer(model)
+            shap_values = explainer.shap_values(X_shap)
+
+            if isinstance(shap_values, list):
+                shap_values = shap_values[1]
+            elif shap_values.ndim == 3:
+                shap_values = shap_values[:, :, 1]
+
+            mean_abs_shap = np.abs(shap_values).mean(axis=0)
+            shap_samples.append(mean_abs_shap)
+
+    if not gain_samples:
+        raise RuntimeError("No se pudo estimar ninguna réplica de XGBoost.")
+
+    gain_samples = np.vstack(gain_samples)
+
+    alpha = (1 - ci_level) / 2
+    lower_q = alpha * 100
+    upper_q = (1 - alpha) * 100
+
+    gain_rows = []
+
+    for j, col in enumerate(X_train.columns):
+        values = gain_samples[:, j]
+
+        gain_rows.append(
+            {
+                "variable": col,
+                "gain_boot_promedio": values.mean(),
+                "gain_boot_mediana": np.median(values),
+                "gain_boot_sd": values.std(ddof=1),
+                f"gain_ic_{int(ci_level*100)}_inferior": np.percentile(values, lower_q),
+                f"gain_ic_{int(ci_level*100)}_superior": np.percentile(values, upper_q),
+                "pct_veces_cero": np.mean(values == 0),
+            }
+        )
+
+    resumen_gain = (
+        pd.DataFrame(gain_rows)
+        .sort_values("gain_boot_promedio", ascending=False)
+        .reset_index(drop=True)
+    )
+
+    resumen_shap = None
+
+    if SHAP_AVAILABLE and shap_samples:
+        shap_samples = np.vstack(shap_samples)
+
+        shap_rows = []
+
+        for j, col in enumerate(X_train.columns):
+            values = shap_samples[:, j]
+
+            shap_rows.append(
+                {
+                    "variable": col,
+                    "mean_abs_shap_boot_promedio": values.mean(),
+                    "mean_abs_shap_boot_mediana": np.median(values),
+                    "mean_abs_shap_boot_sd": values.std(ddof=1),
+                    f"shap_ic_{int(ci_level*100)}_inferior": np.percentile(values, lower_q),
+                    f"shap_ic_{int(ci_level*100)}_superior": np.percentile(values, upper_q),
+                    "pct_veces_cero": np.mean(values == 0),
+                }
+            )
+
+        resumen_shap = (
+            pd.DataFrame(shap_rows)
+            .sort_values("mean_abs_shap_boot_promedio", ascending=False)
+            .reset_index(drop=True)
+        )
+
+    return resumen_gain, resumen_shap
+
+
+# ----------------------------------------------------------------------
+# 6. Métricas base por modelo
+# ----------------------------------------------------------------------
+
+def model_metrics(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    model_name: str,
+    model_type: str,
+) -> pd.DataFrame:
+    if model_type == "logreg":
+        model = LogisticRegression(**LOGREG_PARAMS)
+    elif model_type == "xgb":
+        model = XGBClassifier(**XGB_PARAMS)
+    else:
+        raise ValueError("model_type debe ser 'logreg' o 'xgb'.")
+
+    model.fit(X_train, y_train)
+
+    auc_train = roc_auc_score(y_train, model.predict_proba(X_train)[:, 1])
+    auc_test = roc_auc_score(y_test, model.predict_proba(X_test)[:, 1])
+
+    return pd.DataFrame(
+        [
+            {
+                "modelo": model_name,
+                "auc_train": auc_train,
+                "auc_test": auc_test,
+                "brecha_auc": auc_train - auc_test,
+            }
+        ]
+    )
+
+
+# ----------------------------------------------------------------------
+# 7. Ejecución principal
+# ----------------------------------------------------------------------
+
+def main():
+    print("Cargando datos...")
+    df = pd.read_csv(DATA_PATH)
+
+    df[TARGET] = pd.to_numeric(df[TARGET], errors="coerce")
+    df = df.dropna(subset=[TARGET])
+    df[TARGET] = df[TARGET].astype(int)
+
+    if set(df[TARGET].unique()) - {0, 1}:
+        raise ValueError("La variable objetivo debe ser binaria: 0 y 1.")
+
+    print(f"Registros totales: {len(df):,}")
+    print(f"Tasa positiva global: {df[TARGET].mean():.4f}\n")
+
+    validate_columns(df, LOGREG_COLS, TARGET, "Regresión logística")
+    validate_columns(df, XGB_COLS, TARGET, "XGBoost")
+
+    X_logreg, y_logreg = prepare_model_data(df, LOGREG_COLS, TARGET)
+    X_xgb, y_xgb = prepare_model_data(df, XGB_COLS, TARGET)
+
+    Xlr_train, Xlr_test, ylr_train, ylr_test = make_train_test(X_logreg, y_logreg)
+    Xxgb_train, Xxgb_test, yxgb_train, yxgb_test = make_train_test(X_xgb, y_xgb)
+
+    print("== Split regresión logística ==")
+    print(f"Train: {Xlr_train.shape:,} | Test: {Xlr_test.shape:,}")
+    print(f"Tasa positiva train: {ylr_train.mean():.4f} | test: {ylr_test.mean():.4f}\n")
+
+    print("== Split XGBoost ==")
+    print(f"Train: {Xxgb_train.shape:,} | Test: {Xxgb_test.shape:,}")
+    print(f"Tasa positiva train: {yxgb_train.mean():.4f} | test: {yxgb_test.mean():.4f}\n")
+
+    # PSI separado por modelo
+    psi_logreg = psi_report(Xlr_train, Xlr_test, "Regresión logística")
+    psi_xgb = psi_report(Xxgb_train, Xxgb_test, "XGBoost")
+    psi_all = pd.concat([psi_logreg, psi_xgb], ignore_index=True)
+
+    print("== PSI regresión logística ==")
+    print(psi_logreg.to_string(index=False), "\n")
+
+    print("== PSI XGBoost ==")
+    print(psi_xgb.to_string(index=False), "\n")
+
+    # Métricas base
+    metrics_logreg = model_metrics(
+        Xlr_train, ylr_train, Xlr_test, ylr_test,
+        "Regresión logística", "logreg"
+    )
+
+    metrics_xgb = model_metrics(
+        Xxgb_train, yxgb_train, Xxgb_test, yxgb_test,
+        "XGBoost", "xgb"
+    )
+
+    metrics_all = pd.concat([metrics_logreg, metrics_xgb], ignore_index=True)
+
+    print("== Métricas base ==")
+    print(metrics_all.to_string(index=False), "\n")
+
+    # Bootstrap RL
+    print(f"== Bootstrap regresión logística: {N_BOOTSTRAP} réplicas ==")
+    print(f"Tamaño por réplica: {BOOTSTRAP_SAMPLE_SIZE:,} registros")
+
+    logreg_coef, logreg_intercept = bootstrap_logreg(
+        X_train=Xlr_train,
+        y_train=ylr_train,
+        n_bootstrap=N_BOOTSTRAP,
+        sample_size=BOOTSTRAP_SAMPLE_SIZE,
+        ci_level=CI_LEVEL,
+        random_state=RANDOM_STATE,
+    )
+
+    print(logreg_coef.to_string(index=False))
+    print("\nIntercepto:")
+    print(logreg_intercept.to_string(index=False), "\n")
+
+    # Bootstrap XGB
+    print(f"== Bootstrap XGBoost: {N_BOOTSTRAP} réplicas ==")
+
+    xgb_gain, xgb_shap = bootstrap_xgb(
+        X_train=Xxgb_train,
+        y_train=yxgb_train,
+        n_bootstrap=N_BOOTSTRAP,
+        sample_size=BOOTSTRAP_SAMPLE_SIZE,
+        ci_level=CI_LEVEL,
+        random_state=RANDOM_STATE,
+        shap_sample_size=SHAP_SAMPLE_SIZE,
+    )
+
+    print("Feature importance por gain:")
+    print(xgb_gain.to_string(index=False))
+
+    if xgb_shap is not None:
+        print("\nImportancia por |SHAP| medio:")
+        print(xgb_shap.to_string(index=False))
+    else:
+        print("\nSHAP no está instalado. Instálalo con: pip install shap")
+
+    # Exportar
+    with pd.ExcelWriter("resultados_bootstrap_variables_diferentes.xlsx") as writer:
+        psi_all.to_excel(writer, sheet_name="PSI", index=False)
+        metrics_all.to_excel(writer, sheet_name="Metricas", index=False)
+        logreg_coef.to_excel(writer, sheet_name="LogReg_Coeficientes", index=False)
+        logreg_intercept.to_excel(writer, sheet_name="LogReg_Intercepto", index=False)
+        xgb_gain.to_excel(writer, sheet_name="XGB_Gain", index=False)
+
+        if xgb_shap is not None:
+            xgb_shap.to_excel(writer, sheet_name="XGB_SHAP", index=False)
+
+    print("\nResultados exportados a: resultados_bootstrap_variables_diferentes.xlsx")
+
+
+if __name__ == "__main__":
+    main()
