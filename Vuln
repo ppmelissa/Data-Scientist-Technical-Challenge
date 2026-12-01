@@ -1,0 +1,77 @@
+import numpy as np
+import pandas as pd
+
+corr = X_train.corr(method="spearman").abs()
+
+# Conserva la variable con mayor AR dentro de cada grupo correlacionado
+ar_dict = ranking.set_index("variable")["poder_discriminante"].to_dict()
+
+eliminadas = []
+variables = list(X_train.columns)
+
+for i, v1 in enumerate(variables):
+    if v1 in eliminadas:
+        continue
+    for v2 in variables[i+1:]:
+        if v2 in eliminadas:
+            continue
+        if corr.loc[v1, v2] >= 0.70:
+            # Se elimina la de menor AR
+            if ar_dict.get(v1, 0) >= ar_dict.get(v2, 0):
+                eliminadas.append(v2)
+            else:
+                eliminadas.append(v1)
+
+X_reducido = X_train.drop(columns=list(set(eliminadas)))
+print(f"Variables restantes: {X_reducido.shape[1]}")
+
+
+import statsmodels.api as sm
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+X_num = X_reducido.select_dtypes(include=np.number)
+
+# Imputa antes de calcular VIF
+X_num = X_num.fillna(X_num.median())
+X_vif = sm.add_constant(X_num)
+
+vif = pd.DataFrame({
+    "variable": X_vif.columns,
+    "VIF": [variance_inflation_factor(X_vif.values, i)
+            for i in range(X_vif.shape[1])]
+}).sort_values("VIF", ascending=False)
+
+print(vif)
+
+
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.feature_selection import SelectFromModel
+from sklearn.model_selection import TimeSeriesSplit, cross_val_score
+
+lasso = LogisticRegression(
+    penalty="l1",
+    solver="saga",
+    C=0.05,
+    max_iter=5000,
+    class_weight="balanced",
+    random_state=42
+)
+
+modelo = Pipeline([
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler()),
+    ("seleccion", SelectFromModel(lasso, threshold="median")),
+    ("logreg", LogisticRegression(
+        max_iter=5000,
+        class_weight="balanced",
+        random_state=42
+    ))
+])
+
+cv = TimeSeriesSplit(n_splits=5)
+auc = cross_val_score(modelo, X_reducido, y_train, cv=cv, scoring="roc_auc")
+
+print(auc, auc.mean())
